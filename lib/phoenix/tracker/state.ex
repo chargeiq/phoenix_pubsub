@@ -59,10 +59,12 @@ defmodule Phoenix.Tracker.State do
       mode: :normal,
       values: :ets.new(shard_name, [:named_table, :protected, :ordered_set]),
       pids: :ets.new(:pids, [:duplicate_bag]),
-      down_replicas: :ets.new(
-        down_replicas_table(shard_name),
-        [:named_table, :protected, :bag, {:read_concurrency, true}]
-      )})
+      down_replicas:
+        :ets.new(
+          down_replicas_table(shard_name),
+          [:named_table, :protected, :bag, {:read_concurrency, true}]
+        )
+    })
   end
 
   @doc """
@@ -147,6 +149,7 @@ defmodule Phoenix.Tracker.State do
   def get_by_topic(%State{values: values} = state, topic) do
     tracked_values(values, topic, down_replicas(state))
   end
+
   def get_by_topic(shard_name, topic) do
     tracked_values(shard_name, topic, down_replicas(shard_name))
   end
@@ -161,10 +164,11 @@ defmodule Phoenix.Tracker.State do
       [_ | _] = metas -> metas
     end
   end
+
   def get_by_key(shard_name, topic, key) do
     case tracked_key(shard_name, topic, key, down_replicas(shard_name)) do
       [] -> []
-      [_|_] = metas -> metas
+      [_ | _] = metas -> metas
     end
   end
 
@@ -294,6 +298,7 @@ defmodule Phoenix.Tracker.State do
     known_keys = Map.keys(remote_context)
     pruned_clouds = Map.take(clouds, known_keys)
     pruned_context = Map.take(state.context, known_keys)
+
     # fn {{topic, pid, key}, meta, {replica, clock}} when replica !== remote_ref ->
     #  {{replica, clock}, {pid, topic, key, meta}}
     # end
@@ -404,6 +409,7 @@ defmodule Phoenix.Tracker.State do
     %State{context: remote_context, clouds: remote_clouds} = remote
     init = {unioned_clouds, delta, [], []}
     local_replica = local.replica
+
     # fn {_, _, {replica, _}} = result when replica != local_replica -> result end
     ms = [
       {
