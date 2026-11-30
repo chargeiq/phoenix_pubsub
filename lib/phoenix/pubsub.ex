@@ -42,24 +42,6 @@ defmodule Phoenix.PubSub do
 
   See `Phoenix.PubSub.Adapter` to implement a custom adapter.
 
-  ## Custom dispatching
-
-  Phoenix.PubSub allows developers to perform custom dispatching
-  by passing a `dispatcher` module which is responsible for local
-  message deliveries.
-
-  The dispatcher must be available on all nodes running the PubSub
-  system. The `dispatch/3` function of the given module will be
-  invoked with the subscriptions entries, the broadcaster identifier
-  (either a pid or `:none`), and the message to broadcast.
-
-  You may want to use the dispatcher to perform special delivery for
-  certain subscriptions. This can be done by passing the :metadata
-  option during subscriptions. For instance, Phoenix Channels use a
-  custom `value` to provide "fastlaning", allowing messages broadcast
-  to thousands or even millions of users to be encoded once and written
-  directly to sockets instead of being encoded per channel.
-
   ## Safe pool size migration (when using `Phoenix.PubSub.PG2` adapter)
 
   When you need to change the pool size in a running cluster,
@@ -171,6 +153,17 @@ defmodule Phoenix.PubSub do
     * `:broadcast_pool_size` - number of pubsub partitions used for broadcasting messages
       (defaults to `:pool_size`). This option is used during pool size migrations to ensure
       no messages are lost. See the "Safe Pool Size Migration" section in the module documentation.
+    * `:dispatcher` - the default dispatcher module for broadcasts
+      (defaults to `Phoenix.PubSub`). Can be overridden per-call by
+      passing a dispatcher to `broadcast/4` and friends.
+    * `:group_by` - controls how the underlying `Registry` partitions
+      subscriptions, either `:pid` or `:key` (defaults to `:pid`). With
+      `:pid`, entries are grouped by subscriber pid — best when topics
+      have many subscribers each. With `:key`, entries are grouped by
+      topic so key-based lookups touch a single partition — best when
+      there are many topics with few subscribers each. `:key` requires
+      Elixir v1.19 or later. See `Registry.start_link/1` for the
+      underlying trade-offs.
 
   """
   @spec child_spec(keyword) :: Supervisor.child_spec()
@@ -193,16 +186,37 @@ defmodule Phoenix.PubSub do
 
   ## Options
 
-    * `:metadata` - provides metadata to be attached to this
+    * `:sender` - sets a custom `{module, metadata}` tuple that
+      is called when broadcasting a message. See `Phoenix.PubSub.Sender`
+      for more information
+
+    * `:metadata` - DEPRECATED. Use `:sender` instead.
+      provides metadata to be attached to this
       subscription. The metadata can be used by custom
-      dispatching mechanisms. See the "Custom dispatching"
-      section in the module documentation
+      dispatching mechanisms. Metadata in the shape
+      of `[atom | term]` is reserved for senders and raises
 
   """
   @spec subscribe(t, topic, keyword) :: :ok | {:error, term}
   def subscribe(pubsub, topic, opts \\ [])
       when is_atom(pubsub) and is_binary(topic) and is_list(opts) do
-    case Registry.register(pubsub, topic, opts[:metadata]) do
+    meta =
+      case opts[:sender] do
+        {mod, term} when is_atom(mod) ->
+          [mod | term]
+
+        _ ->
+          # TODO: Deprecate me
+          case opts[:metadata] do
+            [mod | _] when is_atom(mod) ->
+              raise "passing metadata in the shape of [module | term] to subscribe is unsupported"
+
+            other ->
+              other
+          end
+      end
+
+    case Registry.register(pubsub, topic, meta) do
       {:ok, _} -> :ok
       {:error, _} = error -> error
     end
@@ -217,19 +231,84 @@ defmodule Phoenix.PubSub do
   end
 
   @doc """
+  Unsubscribes the caller from the PubSub adapter's topic taking the metadata into consideration.
+
+  Unlike `unsubscribe/2`, this function matches on the metadata provided as an option when subscribed.
+  This is useful when you have multiple subscriptions for the same topic with different metadata.
+
+  ## Example
+
+      iex> PubSub.subscribe(:my_pubsub, "users:123", metadata: :fast)
+      :ok
+      iex> PubSub.subscribe(:my_pubsub, "users:123", metadata: :slow)
+      :ok
+      iex> PubSub.unsubscribe_match(:my_pubsub, "users:123", :fast)
+      :ok
+      # Only the :fast subscription is removed, :slow remains active
+
+  """
+  @doc deprecated:
+         "Using custom metadata when subscribing is deprecated, use the `:sender` option of `subscribe/3` instead. See `Phoenix.PubSub.Sender`."
+  @spec unsubscribe_match(t, topic, term) :: :ok
+  def unsubscribe_match(pubsub, topic, metadata) when is_atom(pubsub) and is_binary(topic) do
+    Registry.unregister_match(pubsub, topic, metadata)
+  end
+
+  @doc """
+  Unsubscribes the caller from the PubSub adapter's topic taking the sender into consideration.
+
+  Accepts a `{module, metadata}` tuple, as passed to the `:sender` option of
+  `subscribe/3`. Removes all of the caller's subscriptions for the topic whose
+  sender module and metadata match, preserving other subscriptions.
+
+  The metadata follows the same pattern-matching rules as `unsubscribe_match/3`.
+  For example, `{MySender, :_}` matches any metadata for `MySender`.
+
+  ## Example
+
+      iex> PubSub.subscribe(:my_pubsub, "users:123", sender: {MySender, :fast})
+      :ok
+      iex> PubSub.subscribe(:my_pubsub, "users:123", sender: {MySender, :slow})
+      :ok
+      iex> PubSub.unsubscribe_sender(:my_pubsub, "users:123", {MySender, :fast})
+      :ok
+      # Only the :fast subscription is removed, :slow remains active
+
+  """
+  @spec unsubscribe_sender(t, topic, {module(), term()}) :: :ok
+  def unsubscribe_sender(pubsub, topic, {module, metadata})
+      when is_atom(pubsub) and is_binary(topic) and is_atom(module) do
+    unsubscribe_match(pubsub, topic, [module | metadata])
+  end
+
+  @doc """
   Broadcasts message on given topic across the whole cluster.
 
     * `pubsub` - The name of the pubsub system
     * `topic` - The topic to broadcast to, ie: `"users:123"`
     * `message` - The payload of the broadcast
 
-  A custom dispatcher may also be given as a fourth, optional argument.
-  See the "Custom dispatching" section in the module documentation.
   """
+  @spec broadcast(t, topic, message) :: :ok | {:error, term}
+  def broadcast(pubsub, topic, message)
+      when is_atom(pubsub) and is_binary(topic) do
+    {:ok, {adapter, name, dispatcher}} = Registry.meta(pubsub, :pubsub)
+
+    with :ok <- adapter.broadcast(name, topic, message, dispatcher) do
+      dispatch(pubsub, :none, topic, message, dispatcher)
+    end
+  end
+
+  @doc """
+  Broadcasts message on given topic across the whole cluster using a custom dispatcher.
+  """
+  @doc deprecated:
+         "Custom dispatchers are deprecated, use the `:sender` option of `subscribe/3` instead. See `Phoenix.PubSub.Sender`."
   @spec broadcast(t, topic, message, dispatcher) :: :ok | {:error, term}
-  def broadcast(pubsub, topic, message, dispatcher \\ __MODULE__)
+  def broadcast(pubsub, topic, message, dispatcher)
       when is_atom(pubsub) and is_binary(topic) and is_atom(dispatcher) do
-    {:ok, {adapter, name}} = Registry.meta(pubsub, :pubsub)
+    {:ok, {adapter, name, default_dispatcher}} = Registry.meta(pubsub, :pubsub)
+    dispatcher = dispatcher || default_dispatcher
 
     with :ok <- adapter.broadcast(name, topic, message, dispatcher) do
       dispatch(pubsub, :none, topic, message, dispatcher)
@@ -246,14 +325,28 @@ defmodule Phoenix.PubSub do
 
   The default dispatcher will broadcast the message to all subscribers except for the
   process that initiated the broadcast.
-
-  A custom dispatcher may also be given as a fifth, optional argument.
-  See the "Custom dispatching" section in the module documentation.
   """
+  @spec broadcast_from(t, pid, topic, message) :: :ok | {:error, term}
+  def broadcast_from(pubsub, from, topic, message)
+      when is_atom(pubsub) and is_pid(from) and is_binary(topic) do
+    {:ok, {adapter, name, dispatcher}} = Registry.meta(pubsub, :pubsub)
+
+    with :ok <- adapter.broadcast(name, topic, message, dispatcher) do
+      dispatch(pubsub, from, topic, message, dispatcher)
+    end
+  end
+
+  @doc """
+  Broadcasts message on given topic from the given process across the whole cluster
+  using a custom dispatcher.
+  """
+  @doc deprecated:
+         "Custom dispatchers are deprecated, use the `:sender` option of `subscribe/3` instead. See `Phoenix.PubSub.Sender`."
   @spec broadcast_from(t, pid, topic, message, dispatcher) :: :ok | {:error, term}
-  def broadcast_from(pubsub, from, topic, message, dispatcher \\ __MODULE__)
+  def broadcast_from(pubsub, from, topic, message, dispatcher)
       when is_atom(pubsub) and is_pid(from) and is_binary(topic) and is_atom(dispatcher) do
-    {:ok, {adapter, name}} = Registry.meta(pubsub, :pubsub)
+    {:ok, {adapter, name, default_dispatcher}} = Registry.meta(pubsub, :pubsub)
+    dispatcher = dispatcher || default_dispatcher
 
     with :ok <- adapter.broadcast(name, topic, message, dispatcher) do
       dispatch(pubsub, from, topic, message, dispatcher)
@@ -267,13 +360,25 @@ defmodule Phoenix.PubSub do
     * `topic` - The topic to broadcast to, ie: `"users:123"`
     * `message` - The payload of the broadcast
 
-  A custom dispatcher may also be given as a fourth, optional argument.
-  See the "Custom dispatching" section in the module documentation.
   """
-  @spec local_broadcast(t, topic, message, dispatcher) :: :ok
-  def local_broadcast(pubsub, topic, message, dispatcher \\ __MODULE__)
-      when is_atom(pubsub) and is_binary(topic) and is_atom(dispatcher) do
+  @spec local_broadcast(t, topic, message) :: :ok
+  def local_broadcast(pubsub, topic, message)
+      when is_atom(pubsub) and is_binary(topic) do
+    {:ok, {_adapter, _name, dispatcher}} = Registry.meta(pubsub, :pubsub)
     dispatch(pubsub, :none, topic, message, dispatcher)
+  end
+
+  @doc """
+  Broadcasts message on given topic only for the current node
+  with a custom dispatcher.
+  """
+  @doc deprecated:
+         "Custom dispatchers are deprecated, use the `:sender` option of `subscribe/3` instead. See `Phoenix.PubSub.Sender`."
+  @spec local_broadcast(t, topic, message, dispatcher) :: :ok
+  def local_broadcast(pubsub, topic, message, dispatcher)
+      when is_atom(pubsub) and is_binary(topic) and is_atom(dispatcher) do
+    {:ok, {_adapter, _name, default_dispatcher}} = Registry.meta(pubsub, :pubsub)
+    dispatch(pubsub, :none, topic, message, dispatcher || default_dispatcher)
   end
 
   @doc """
@@ -286,14 +391,25 @@ defmodule Phoenix.PubSub do
 
   The default dispatcher will broadcast the message to all subscribers except for the
   process that initiated the broadcast.
-
-  A custom dispatcher may also be given as a fifth, optional argument.
-  See the "Custom dispatching" section in the module documentation.
   """
-  @spec local_broadcast_from(t, pid, topic, message, dispatcher) :: :ok
-  def local_broadcast_from(pubsub, from, topic, message, dispatcher \\ __MODULE__)
-      when is_atom(pubsub) and is_pid(from) and is_binary(topic) and is_atom(dispatcher) do
+  @spec local_broadcast_from(t, pid, topic, message) :: :ok
+  def local_broadcast_from(pubsub, from, topic, message)
+      when is_atom(pubsub) and is_pid(from) and is_binary(topic) do
+    {:ok, {_adapter, _name, dispatcher}} = Registry.meta(pubsub, :pubsub)
     dispatch(pubsub, from, topic, message, dispatcher)
+  end
+
+  @doc """
+  Broadcasts message on given topic from a given process only for the current node
+  using a custom dispatcher.
+  """
+  @doc deprecated:
+         "Custom dispatchers are deprecated, use the `:sender` option of `subscribe/3` instead. See `Phoenix.PubSub.Sender`."
+  @spec local_broadcast_from(t, pid, topic, message, dispatcher) :: :ok
+  def local_broadcast_from(pubsub, from, topic, message, dispatcher)
+      when is_atom(pubsub) and is_pid(from) and is_binary(topic) and is_atom(dispatcher) do
+    {:ok, {_adapter, _name, default_dispatcher}} = Registry.meta(pubsub, :pubsub)
+    dispatch(pubsub, from, topic, message, dispatcher || default_dispatcher)
   end
 
   @doc """
@@ -305,24 +421,57 @@ defmodule Phoenix.PubSub do
     * `message` - The payload of the broadcast
 
   **DO NOT** use this function if you wish to broadcast to the current
-  node, as it is always serialized, use `local_broadcast/4` instead.
-
-  A custom dispatcher may also be given as a fifth, optional argument.
-  See the "Custom dispatching" section in the module documentation.
+  node, as it is always serialized, use `local_broadcast/3` instead.
   """
-  @spec direct_broadcast(node_name, t, topic, message, dispatcher) :: :ok | {:error, term}
-  def direct_broadcast(node_name, pubsub, topic, message, dispatcher \\ __MODULE__)
-      when is_atom(pubsub) and is_binary(topic) and is_atom(dispatcher) do
-    {:ok, {adapter, name}} = Registry.meta(pubsub, :pubsub)
+  @spec direct_broadcast(node_name, t, topic, message) :: :ok | {:error, term}
+  def direct_broadcast(node_name, pubsub, topic, message)
+      when is_atom(pubsub) and is_binary(topic) do
+    {:ok, {adapter, name, dispatcher}} = Registry.meta(pubsub, :pubsub)
     adapter.direct_broadcast(name, node_name, topic, message, dispatcher)
+  end
+
+  @doc """
+  Broadcasts message on given topic to a given node using a custom dispatcher.
+  """
+  @doc deprecated:
+         "Custom dispatchers are deprecated, use the `:sender` option of `subscribe/3` instead. See `Phoenix.PubSub.Sender`."
+  @spec direct_broadcast(node_name, t, topic, message, dispatcher) :: :ok | {:error, term}
+  def direct_broadcast(node_name, pubsub, topic, message, dispatcher)
+      when is_atom(pubsub) and is_binary(topic) and is_atom(dispatcher) do
+    {:ok, {adapter, name, default_dispatcher}} = Registry.meta(pubsub, :pubsub)
+    adapter.direct_broadcast(name, node_name, topic, message, dispatcher || default_dispatcher)
+  end
+
+  @doc """
+  Raising version of `broadcast/3`.
+  """
+  @spec broadcast!(t, topic, message) :: :ok
+  def broadcast!(pubsub, topic, message) do
+    case broadcast(pubsub, topic, message) do
+      :ok -> :ok
+      {:error, error} -> raise BroadcastError, "broadcast failed: #{inspect(error)}"
+    end
   end
 
   @doc """
   Raising version of `broadcast/4`.
   """
+  @doc deprecated:
+         "Custom dispatchers are deprecated, use the `:sender` option of `subscribe/3` instead. See `Phoenix.PubSub.Sender`."
   @spec broadcast!(t, topic, message, dispatcher) :: :ok
-  def broadcast!(pubsub, topic, message, dispatcher \\ __MODULE__) do
+  def broadcast!(pubsub, topic, message, dispatcher) do
     case broadcast(pubsub, topic, message, dispatcher) do
+      :ok -> :ok
+      {:error, error} -> raise BroadcastError, "broadcast failed: #{inspect(error)}"
+    end
+  end
+
+  @doc """
+  Raising version of `broadcast_from/4`.
+  """
+  @spec broadcast_from!(t, pid, topic, message) :: :ok
+  def broadcast_from!(pubsub, from, topic, message) do
+    case broadcast_from(pubsub, from, topic, message) do
       :ok -> :ok
       {:error, error} -> raise BroadcastError, "broadcast failed: #{inspect(error)}"
     end
@@ -331,9 +480,22 @@ defmodule Phoenix.PubSub do
   @doc """
   Raising version of `broadcast_from/5`.
   """
+  @doc deprecated:
+         "Custom dispatchers are deprecated, use the `:sender` option of `subscribe/3` instead. See `Phoenix.PubSub.Sender`."
   @spec broadcast_from!(t, pid, topic, message, dispatcher) :: :ok
-  def broadcast_from!(pubsub, from, topic, message, dispatcher \\ __MODULE__) do
+  def broadcast_from!(pubsub, from, topic, message, dispatcher) do
     case broadcast_from(pubsub, from, topic, message, dispatcher) do
+      :ok -> :ok
+      {:error, error} -> raise BroadcastError, "broadcast failed: #{inspect(error)}"
+    end
+  end
+
+  @doc """
+  Raising version of `direct_broadcast/4`.
+  """
+  @spec direct_broadcast!(node_name, t, topic, message) :: :ok
+  def direct_broadcast!(node_name, pubsub, topic, message) do
+    case direct_broadcast(node_name, pubsub, topic, message) do
       :ok -> :ok
       {:error, error} -> raise BroadcastError, "broadcast failed: #{inspect(error)}"
     end
@@ -342,8 +504,10 @@ defmodule Phoenix.PubSub do
   @doc """
   Raising version of `direct_broadcast/5`.
   """
+  @doc deprecated:
+         "Custom dispatchers are deprecated, use the `:sender` option of `subscribe/3` instead. See `Phoenix.PubSub.Sender`."
   @spec direct_broadcast!(node_name, t, topic, message, dispatcher) :: :ok
-  def direct_broadcast!(node_name, pubsub, topic, message, dispatcher \\ __MODULE__) do
+  def direct_broadcast!(node_name, pubsub, topic, message, dispatcher) do
     case direct_broadcast(node_name, pubsub, topic, message, dispatcher) do
       :ok -> :ok
       {:error, error} -> raise BroadcastError, "broadcast failed: #{inspect(error)}"
@@ -355,7 +519,7 @@ defmodule Phoenix.PubSub do
   """
   @spec node_name(t) :: node_name
   def node_name(pubsub) do
-    {:ok, {adapter, name}} = Registry.meta(pubsub, :pubsub)
+    {:ok, {adapter, name, _dispatcher}} = Registry.meta(pubsub, :pubsub)
     adapter.node_name(name)
   end
 
@@ -363,23 +527,42 @@ defmodule Phoenix.PubSub do
 
   @doc false
   def dispatch(entries, :none, message) do
-    for {pid, _} <- entries do
-      send(pid, message)
-    end
+    states =
+      for {pid, metadata} <- entries, reduce: %{} do
+        acc ->
+          dispatch_with_optional_sender(pid, metadata, message, acc)
+      end
 
-    :ok
+    Enum.each(states, &finalize_sender/1)
   end
 
   def dispatch(entries, from, message) do
-    for {pid, _} <- entries, pid != from do
-      send(pid, message)
-    end
+    states =
+      for {pid, metadata} <- entries, pid != from, reduce: %{} do
+        acc ->
+          dispatch_with_optional_sender(pid, metadata, message, acc)
+      end
 
-    :ok
+    Enum.each(states, &finalize_sender/1)
   end
 
   defp dispatch(pubsub, from, topic, message, dispatcher) do
     Registry.dispatch(pubsub, topic, {dispatcher, :dispatch, [from, message]})
     :ok
+  end
+
+  defp dispatch_with_optional_sender(pid, [module | meta], message, acc) when is_atom(module) do
+    state = Map.get(acc, module, nil)
+    new_state = module.send(pid, meta, message, state)
+    Map.put(acc, module, new_state)
+  end
+
+  defp dispatch_with_optional_sender(pid, _metadata, message, acc) do
+    send(pid, message)
+    acc
+  end
+
+  defp finalize_sender({module, state}) do
+    if function_exported?(module, :finalize, 1), do: module.finalize(state)
   end
 end

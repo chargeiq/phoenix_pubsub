@@ -41,9 +41,16 @@ defmodule Phoenix.PubSubTest do
 
   setup config do
     size = config[:pool_size] || 1
-    registry_size = config[:registry_size] || config[:registry_pool_size] || config[:pool_size] ||  1
+
+    registry_size =
+      config[:registry_size] || config[:registry_pool_size] || config[:pool_size] || 1
+
     {adapter, adapter_opts} = Application.get_env(:phoenix_pubsub, :test_adapter)
-    adapter_opts = [adapter: adapter, name: config.test, pool_size: size, registry_size: registry_size] ++ adapter_opts
+
+    adapter_opts =
+      [adapter: adapter, name: config.test, pool_size: size, registry_size: registry_size] ++
+        adapter_opts
+
     start_supervised!({Phoenix.PubSub, adapter_opts})
 
     opts = %{
@@ -70,6 +77,39 @@ defmodule Phoenix.PubSubTest do
       assert subscribers(config, config.topic) == [{pid, nil}]
       assert rpc(pid, fn -> PubSub.unsubscribe(config.pubsub, config.topic) end)
       assert subscribers(config, config.topic) |> length == 0
+    end
+
+    @tag pool_size: size
+    test "pool #{size}: subscribe and unsubscribe with metadata", config do
+      pid = spawn_pid()
+      pid2 = spawn_pid()
+      assert subscribers(config, config.topic) |> length == 0
+
+      # Subscribe with different metadata variants
+      assert rpc(pid, fn ->
+               PubSub.subscribe(config.pubsub, config.topic, metadata: :custom)
+             end)
+
+      assert rpc(pid, fn ->
+               PubSub.subscribe(config.pubsub, config.topic, metadata: :other)
+             end)
+
+      assert rpc(pid2, fn -> PubSub.subscribe(config.pubsub, config.topic) end)
+
+      # Verify all subscriptions exist
+      assert length(subscribers(config, config.topic)) == 3
+      assert {pid, :custom} in subscribers(config, config.topic)
+      assert {pid, :other} in subscribers(config, config.topic)
+      assert {pid2, nil} in subscribers(config, config.topic)
+
+      # Unsubscribe only the :custom metadata subscription
+      assert rpc(pid, fn -> PubSub.unsubscribe_match(config.pubsub, config.topic, :custom) end)
+
+      # Verify only :custom was removed, others remain
+      assert length(subscribers(config, config.topic)) == 2
+      assert {pid, :other} in subscribers(config, config.topic)
+      assert {pid2, nil} in subscribers(config, config.topic)
+      refute {pid, :custom} in subscribers(config, config.topic)
     end
 
     @tag pool_size: size
@@ -184,7 +224,8 @@ defmodule Phoenix.PubSubTest do
     assert_ets_duplicate_count(config.pubsub, 2)
 
     assert :persistent_term.get(config.adapter_name) ==
-      {config.adapter_name, :"#{config.adapter_name}_2", :"#{config.adapter_name}_3", :"#{config.adapter_name}_4"}
+             {config.adapter_name, :"#{config.adapter_name}_2", :"#{config.adapter_name}_3",
+              :"#{config.adapter_name}_4"}
   end
 
   @tag pool_size: 3
@@ -193,7 +234,7 @@ defmodule Phoenix.PubSubTest do
     assert_ets_duplicate_count(config.pubsub, 3)
 
     assert :persistent_term.get(config.adapter_name) ==
-      {config.adapter_name, :"#{config.adapter_name}_2", :"#{config.adapter_name}_3"}
+             {config.adapter_name, :"#{config.adapter_name}_2", :"#{config.adapter_name}_3"}
   end
 
   defp assert_ets_duplicate_count(pubsub, count) do

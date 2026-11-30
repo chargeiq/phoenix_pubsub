@@ -9,38 +9,35 @@ defmodule Phoenix.PubSub.Cluster do
     # Turn node into a distributed node with the given long name
     :net_kernel.start([:"primary@127.0.0.1"])
 
-    # Allow spawned nodes to fetch all code from this node
-    :erl_boot_server.start([])
-    allow_boot to_charlist("127.0.0.1")
-
     nodes
     |> Enum.map(&Task.async(fn -> spawn_node(&1) end))
     |> Enum.map(&Task.await(&1, 30_000))
   end
 
   defp spawn_node({node_host, opts}) do
-    {:ok, node} = :slave.start(to_charlist("127.0.0.1"), node_name(node_host), inet_loader_args())
+    cookie = :erlang.get_cookie()
+
+    {:ok, _peer, node} =
+      :peer.start(%{
+        name: node_name(node_host),
+        host: ~c"127.0.0.1",
+        env: [{~c"ERL_AFLAGS", ~c"-setcookie #{cookie}"}]
+      })
+
+    true = Node.connect(node)
     add_code_paths(node)
     transfer_configuration(node)
     ensure_applications_started(node)
     start_pubsub(node, opts)
     {:ok, node}
   end
+
   defp spawn_node(node_host) do
     spawn_node({node_host, []})
   end
 
   defp rpc(node, module, function, args) do
     :rpc.block_call(node, module, function, args)
-  end
-
-  defp inet_loader_args do
-    to_charlist("-loader inet -hosts 127.0.0.1 -setcookie #{:erlang.get_cookie()}")
-  end
-
-  defp allow_boot(host) do
-    {:ok, ipv4} = :inet.parse_ipv4_address(host)
-    :erl_boot_server.add_slave(ipv4)
   end
 
   defp add_code_paths(node) do
@@ -58,6 +55,7 @@ defmodule Phoenix.PubSub.Cluster do
   defp ensure_applications_started(node) do
     rpc(node, Application, :ensure_all_started, [:mix])
     rpc(node, Mix, :env, [Mix.env()])
+
     for {app_name, _, _} <- Application.loaded_applications() do
       rpc(node, Application, :ensure_all_started, [app_name])
     end
@@ -65,6 +63,7 @@ defmodule Phoenix.PubSub.Cluster do
 
   defp start_pubsub(node, opts) do
     opts = [name: Phoenix.PubSubTest, pool_size: 4] |> Keyword.merge(opts)
+
     args = [
       [{Phoenix.PubSub, opts}],
       [strategy: :one_for_one]
@@ -78,6 +77,6 @@ defmodule Phoenix.PubSub.Cluster do
     |> to_string
     |> String.split("@")
     |> Enum.at(0)
-    |> String.to_atom
+    |> String.to_atom()
   end
 end
